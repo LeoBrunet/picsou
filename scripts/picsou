@@ -1,0 +1,280 @@
+#!/usr/bin/env bash
+# Commande unique du serveur Picsou sur Mac. Compatible avec le bash 3.2 de macOS.
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+ENV_FILE="$ROOT/server/.env"
+COMPOSE_FILE="$ROOT/server/compose.yml"
+BACKUP_DIR="${PICSOU_BACKUP_DIR:-$HOME/Picsou-Sauvegardes}"
+CONNECTORS="tr caisse-epargne lbp banque-populaire bourse-direct amundi fortuneo corum revolut bnp bricks premiere-brique amex"
+# Une app lancée depuis le Finder n'hérite pas du PATH du terminal.
+export PATH="$PATH:/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:$HOME/.docker/bin"
+
+say() { printf '%s\n' "$*"; }
+die() { printf 'Erreur : %s\n' "$*" >&2; exit 1; }
+
+get() { [ -f "$ENV_FILE" ] || return 0; sed -n "s/^$1=//p" "$ENV_FILE" | tail -1; }
+
+put() {
+  local tmp
+  tmp=$(mktemp "$ROOT/server/.env.XXXXXX")
+  grep -v "^$1=" "$ENV_FILE" > "$tmp" || true
+  printf '%s=%s\n' "$1" "$2" >> "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$ENV_FILE"
+}
+
+port() { local p; p=$(get PICSOU_PORT); printf '%s' "${p:-8080}"; }
+dc() { docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"; }
+need_env() { [ -f "$ENV_FILE" ] || die "serveur pas encore installé. Lance : scripts/picsou setup"; }
+
+need_docker() {
+  command -v docker >/dev/null || die "Docker est introuvable. Ouvre Docker Desktop une première fois."
+  docker info >/dev/null 2>&1 && return 0
+  say "Démarrage de Docker Desktop…"
+  open -ga Docker 2>/dev/null || true
+  local i
+  for i in $(seq 1 60); do docker info >/dev/null 2>&1 && return 0; sleep 2; done
+  die "Docker ne répond pas."
+}
+
+healthy() { curl -fsS -m 3 -o /dev/null "http://127.0.0.1:${1:-$(port)}/actuator/health/readiness" 2>/dev/null; }
+
+wait_ready() {
+  local i
+  for i in $(seq 1 60); do healthy "$1" && return 0; sleep 2; done
+  die "Picsou ne répond pas sur le port $1. Regarde : scripts/picsou logs"
+}
+
+ts() {
+  if command -v tailscale >/dev/null; then tailscale "$@"
+  elif [ -x /Applications/Tailscale.app/Contents/MacOS/Tailscale ]; then
+    /Applications/Tailscale.app/Contents/MacOS/Tailscale "$@"
+  else return 127; fi
+}
+
+publish() {
+  local json host existing
+  json=$(ts status --json 2>/dev/null) || die "Tailscale est absent ou éteint. Installe-le (https://tailscale.com/download), connecte-toi, puis relance."
+  host=$(printf '%s' "$json" | plutil -extract Self.DNSName raw -o - - 2>/dev/null) || host=""
+  host=${host%.}
+  [ -n "$host" ] || die "Tailscale n'est pas connecté."
+  existing=$(ts serve status 2>/dev/null || true)
+  case $existing in
+    *"Funnel on"*) die "Tailscale Funnel est actif : il exposerait Picsou sur Internet. Désactive-le d'abord." ;;
+    *"127.0.0.1:$(port)"*|*"localhost:$(port)"*) ;;
+    *proxy*) die "Tailscale sert déjà une autre app. Vérifie : tailscale serve status" ;;
+  esac
+  ts serve --bg "$(port)" || die "Tailscale a refusé. Active MagicDNS et les certificats HTTPS : https://login.tailscale.com/admin/dns"
+  put PICSOU_URL "https://$host"
+}
+
+cmd_setup() {
+  need_docker
+  if [ ! -f "$ENV_FILE" ]; then
+    ( umask 077; cp "$ROOT/server/.env.example" "$ENV_FILE" )
+    chmod 600 "$ENV_FILE"
+  fi
+  [ -n "$(get APP_SIDECAR_API_KEY)" ] || put APP_SIDECAR_API_KEY "$(openssl rand -hex 32)"
+  if [ -z "$(dc ps -q app 2>/dev/null)" ] && curl -s -m 2 -o /dev/null "http://127.0.0.1:$(port)/"; then
+    die "le port $(port) est déjà pris. Change PICSOU_PORT dans server/.env."
+  fi
+  [ -n "$(get PICSOU_URL)" ] || put PICSOU_URL "http://localhost:$(port)"
+  say "Téléchargement de Picsou $(get PICSOU_VERSION)…"
+  dc pull
+  dc up -d
+  wait_ready "$(port)"
+  say "Picsou est prêt : $(get PICSOU_URL)"
+  say "Crée ton compte admin maintenant, puis active la 2FA dans Réglages > Sécurité."
+  open "$(get PICSOU_URL)" 2>/dev/null || true
+}
+
+# Facultatif : accès chiffré depuis l'iPhone, partout, par Tailscale.
+cmd_iphone() {
+  need_env; need_docker
+  healthy "$(port)" || die "démarre d'abord Picsou."
+  publish
+  say "Adresse pour l'iPhone et le Mac : $(get PICSOU_URL)"
+  say "À faire une fois dans Picsou, Administration > Sécurité : ajouter cette adresse et activer les cookies sécurisés."
+  say "Ensuite, n'utilise plus http://localhost : la connexion y serait refusée."
+}
+
+cmd_start() { need_env; need_docker; dc up -d; wait_ready "$(port)"; say "Picsou est démarré."; }
+cmd_stop() { need_env; need_docker; dc stop; say "Picsou est arrêté. Tes données sont conservées."; }
+
+cmd_status() {
+  need_env
+  if healthy "$(port)"; then say "Serveur  : en marche"; else say "Serveur  : arrêté"; fi
+  say "Version  : $(get PICSOU_VERSION)"
+  say "Adresse  : $(get PICSOU_URL)"
+  say "Connecteurs : $(get COMPOSE_PROFILES)"
+}
+
+cmd_doctor() {
+  need_env; need_docker
+  local bad=0 bind
+  bind=$(dc port app 8080 2>/dev/null || true)
+  case $bind in
+    127.0.0.1:*) say "OK   Port visible du Mac seulement" ;;
+    "") say "NON  Le conteneur ne tourne pas"; bad=1 ;;
+    *) say "NON  Port exposé sur le réseau : $bind"; bad=1 ;;
+  esac
+  if healthy "$(port)"; then say "OK   Picsou répond"; else say "NON  Picsou ne répond pas"; bad=1; fi
+  if [ -n "$(get PICSOU_URL)" ] && curl -fsS -m 10 -o /dev/null "$(get PICSOU_URL)/actuator/health/readiness" 2>/dev/null
+  then say "OK   Adresse joignable"; else say "NON  Adresse injoignable"; bad=1; fi
+  case $(ts serve status 2>/dev/null || true) in
+    *"Funnel on"*) say "NON  Tailscale Funnel expose ce Mac sur Internet"; bad=1 ;;
+    *) say "OK   Rien d'exposé sur Internet" ;;
+  esac
+  case $(fdesetup status 2>/dev/null || true) in
+    *"FileVault is On"*) say "OK   Disque chiffré (FileVault)" ;;
+    *) say "NON  FileVault semble désactivé"; bad=1 ;;
+  esac
+  return $bad
+}
+
+cmd_enable() {
+  need_env
+  local name=${1:-} current
+  case " $CONNECTORS " in *" $name "*) ;; *) die "connecteur inconnu. Choix : $CONNECTORS" ;; esac
+  [ -n "$name" ] || die "connecteur manquant. Choix : $CONNECTORS"
+  need_docker
+  current=$(get COMPOSE_PROFILES)
+  case ",$current," in
+    *",$name,"*) ;;
+    *) put COMPOSE_PROFILES "${current:+$current,}$name" ;;
+  esac
+  dc pull "$name-auth"; dc up -d
+  say "Connecteur $name activé."
+}
+
+cmd_disable() {
+  need_env
+  local name=${1:-} kept
+  case " $CONNECTORS " in *" $name "*) ;; *) die "connecteur inconnu. Choix : $CONNECTORS" ;; esac
+  [ -n "$name" ] || die "connecteur manquant. Choix : $CONNECTORS"
+  need_docker
+  dc --profile "$name" rm --stop --force "$name-auth"
+  kept=$(get COMPOSE_PROFILES | tr ',' '\n' | grep -vx "$name" | paste -sd, - || true)
+  put COMPOSE_PROFILES "$kept"
+  say "Connecteur $name désactivé."
+}
+
+ask_passphrase() {
+  local again
+  read -rs -p "Phrase secrète de la sauvegarde (12 caractères minimum) : " PICSOU_ARCHIVE_PASSPHRASE; echo
+  [ "${#PICSOU_ARCHIVE_PASSPHRASE}" -ge 12 ] || die "phrase trop courte."
+  if [ "${1:-}" = confirm ]; then
+    read -rs -p "Encore une fois : " again; echo
+    [ "$again" = "$PICSOU_ARCHIVE_PASSPHRASE" ] || die "les deux phrases diffèrent."
+  fi
+  export PICSOU_ARCHIVE_PASSPHRASE
+}
+
+cmd_backup() {
+  need_env; need_docker
+  healthy "$(port)" || die "démarre d'abord Picsou."
+  ask_passphrase confirm
+  local name
+  name="picsou-$(date +%Y%m%d-%H%M%S).picsou-archive"
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  dc exec -T -e PICSOU_ARCHIVE_PASSPHRASE app picsou export-archive "/data/$name" || die "la sauvegarde a échoué."
+  dc cp "app:/data/$name" "$BACKUP_DIR/$name" || { dc exec -T app rm -f "/data/$name"; die "la copie a échoué."; }
+  dc exec -T app rm -f "/data/$name"
+  unset PICSOU_ARCHIVE_PASSPHRASE
+  [ -s "$BACKUP_DIR/$name" ] || die "la sauvegarde est vide."
+  say "Sauvegarde chiffrée : $BACKUP_DIR/$name"
+  say "Sans la phrase secrète, elle est irrécupérable."
+}
+
+cmd_restore() {
+  need_env
+  local file=${1:-} answer tmp status=0
+  [ -n "$file" ] && [ -f "$file" ] || die "usage : scripts/picsou restore <fichier.picsou-archive>"
+  need_docker
+  say "Cette opération REMPLACE les données actuelles de Picsou."
+  read -r -p "Tape REMPLACER pour continuer : " answer
+  [ "$answer" = REMPLACER ] || die "annulé."
+  ask_passphrase
+  # docker cp donne le fichier à root : il doit rester lisible par l'utilisateur du conteneur.
+  tmp=$(mktemp -d); cp "$file" "$tmp/in"; chmod 644 "$tmp/in"
+  dc stop app || die "Picsou ne s'est pas arrêté. Rien n'a été modifié."
+  if dc cp "$tmp/in" app:/data/restore.picsou-archive; then
+    dc run --rm --no-deps -T -e PICSOU_ARCHIVE_PASSPHRASE app import-archive /data/restore.picsou-archive --replace || status=$?
+    dc run --rm --no-deps -T --entrypoint rm app -f /data/restore.picsou-archive || true
+  else status=1; fi
+  rm -f "$tmp/in"; rmdir "$tmp"
+  unset PICSOU_ARCHIVE_PASSPHRASE
+  [ "$status" -eq 0 ] || die "restauration échouée. Picsou reste arrêté : lis le message ci-dessus avant de relancer."
+  dc start app; wait_ready "$(port)"
+  say "Données restaurées. Reconnecte-toi."
+}
+
+cmd_update() {
+  need_env
+  local version=${1:-} old
+  printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "usage : scripts/picsou update 1.3.11"
+  need_docker
+  say "Sauvegarde obligatoire avant la mise à jour."
+  cmd_backup
+  old=$(get PICSOU_VERSION)
+  put PICSOU_VERSION "$version"
+  if ! dc pull; then put PICSOU_VERSION "$old"; die "version $version introuvable. Rien n'a changé."; fi
+  dc up -d; wait_ready "$(port)"
+  say "Picsou est en version $version (avant : $old)."
+}
+
+# Instance jetable pour développer l'app mobile : données, port et réseau séparés.
+test_dc() {
+  local v; v=$(sed -n 's/^PICSOU_VERSION=//p' "$ROOT/server/.env.example")
+  PICSOU_VERSION=$v PICSOU_PORT=18080 PICSOU_VOLUME=picsou_test_data APP_SIDECAR_API_KEY='' COMPOSE_PROFILES='' \
+    docker compose --env-file /dev/null -p picsou-test -f "$COMPOSE_FILE" "$@"
+}
+cmd_test() {
+  need_docker
+  case ${1:-} in
+    start) test_dc up -d app; wait_ready 18080; say "Serveur de test : http://localhost:18080 (jamais de vraies données ici)" ;;
+    stop) test_dc stop ;;
+    reset) test_dc down -v; say "Serveur de test effacé." ;;
+    *) die "usage : scripts/picsou test start|stop|reset" ;;
+  esac
+}
+
+usage() {
+  cat <<'T'
+Usage : scripts/picsou <commande>
+  setup               première installation
+  start | stop        démarrer, arrêter
+  status | doctor     état ; vérification de sécurité
+  logs                journal du serveur
+  iphone              accès depuis l'iPhone par Tailscale (facultatif)
+  url                 adresse de Picsou
+  app                 construire et installer l'app Mac
+  backup              sauvegarde chiffrée
+  restore <fichier>   restaurer une sauvegarde
+  update <version>    sauvegarder puis mettre à jour
+  enable|disable <banque>   connecteur bancaire lourd (tr, revolut, bnp…)
+  test start|stop|reset     serveur jetable pour l'app mobile
+T
+}
+
+cmd=${1:-}; [ $# -eq 0 ] || shift
+case $cmd in
+  setup) cmd_setup ;;
+  start) cmd_start ;;
+  stop) cmd_stop ;;
+  status) cmd_status ;;
+  doctor) cmd_doctor ;;
+  logs) need_env; need_docker; dc logs --tail 200 -f ;;
+  iphone) cmd_iphone ;;
+  url) need_env; get PICSOU_URL ;;
+  app) exec /bin/bash "$ROOT/macos/build.sh" ;;
+  backup) cmd_backup ;;
+  restore) cmd_restore "$@" ;;
+  update) cmd_update "$@" ;;
+  enable) cmd_enable "$@" ;;
+  disable) cmd_disable "$@" ;;
+  test) cmd_test "$@" ;;
+  ""|help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac
