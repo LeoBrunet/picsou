@@ -32,6 +32,23 @@ diff -ruN a/backend-rs/src/connectors/lbp/sync.rs b/backend-rs/src/connectors/lb
          _ => "La Banque Postale account",
      }
  }
+diff -ruN a/backend-rs/src/ledger/bank_import.rs b/backend-rs/src/ledger/bank_import.rs
+--- a/backend-rs/src/ledger/bank_import.rs
++++ b/backend-rs/src/ledger/bank_import.rs
+@@ -84,7 +84,12 @@
+     }
+     let eur_only: Vec<TransactionData> = fetched
+         .iter()
+-        .filter(|d| java_trim(currency_of(d, account)).eq_ignore_ascii_case(DEFAULT_CURRENCY))
++        // Correctif local : aussi la devise du compte (SEK chez Danske), comme import_provided.
++        .filter(|d| {
++            let currency = java_trim(currency_of(d, account));
++            currency.eq_ignore_ascii_case(DEFAULT_CURRENCY)
++                || currency.eq_ignore_ascii_case(java_trim(&account.currency))
++        })
+         .cloned()
+         .collect();
+     let to_insert = select_new(&mut *conn, account, window_start, &eur_only).await?;
 diff -ruN a/backend-rs/src/sync/finary/client.rs b/backend-rs/src/sync/finary/client.rs
 --- a/backend-rs/src/sync/finary/client.rs
 +++ b/backend-rs/src/sync/finary/client.rs
@@ -122,6 +139,46 @@ diff -ruN a/backend-rs/src/sync/finary/client.rs b/backend-rs/src/sync/finary/cl
  /// URLEncoder.encode(value, UTF_8): form encoding, space as '+'.
  fn form(value: &str) -> String {
      url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+diff -ruN a/frontend/src/components/shared/AccountCard.tsx b/frontend/src/components/shared/AccountCard.tsx
+--- a/frontend/src/components/shared/AccountCard.tsx
++++ b/frontend/src/components/shared/AccountCard.tsx
+@@ -25,6 +25,7 @@
+ import { logoKeyUrl, providerLogoUrl } from '@/lib/provider-logos'
+ import { PROPERTY_KIND_ICONS } from '@/lib/property-icons'
+ import { useInstitutionLogoUrl } from '@/features/accounts/hooks'
++import { useAppStore } from '@/stores/app-store'
+ 
+ interface AccountCardProps {
+   account: Account
+@@ -95,6 +96,10 @@
+   const money = useMoney()
+   const institutionLogoUrl = useInstitutionLogoUrl()
+   const isLoan = account.type === 'LOAN'
++  // Correctif local : un compte en devise étrangère (SEK…) affiche son solde dans sa devise, et
++  // sa contre-valeur dessous. currentBalanceEur était affiché avec le symbole de la devise.
++  const referenceCurrency = useAppStore(state => state.referenceCurrency)
++  const foreign = !isLoan && !!account.currency && account.currency !== referenceCurrency
+   const property = account.type === 'REAL_ESTATE' ? account.realEstate : undefined
+   const propertyKind = property?.propertyKind ?? null
+ 
+@@ -184,10 +189,15 @@
+           )}
+           <div className="mt-2">
+             <CurrencyDisplay
+-              value={isLoan ? -account.currentBalanceEur : account.currentBalanceEur}
+-              currency={account.currency}
++              value={foreign ? account.currentBalance : isLoan ? -account.currentBalanceEur : account.currentBalanceEur}
++              currency={foreign ? account.currency : referenceCurrency}
+               className={cn('text-lg font-semibold', isLoan && NEGATIVE_AMOUNT_CLASS)}
+             />
++            {foreign && (
++              <p className="text-xs text-muted-foreground tabular-nums">
++                ≈ <CurrencyDisplay value={account.currentBalanceEur} currency={referenceCurrency} />
++              </p>
++            )}
+           </div>
+           {isLoan && account.debt && (
+             <p className="mt-1 text-xs text-muted-foreground">
 diff -ruN a/services/lbp-auth/bank.py b/services/lbp-auth/bank.py
 --- a/services/lbp-auth/bank.py
 +++ b/services/lbp-auth/bank.py
