@@ -4,7 +4,7 @@ set -euo pipefail
 SRC=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/p/server" "$T/p/scripts" "$T/bin" "$T/home"
-cp "$SRC/server/compose.yml" "$SRC/server/.env.example" "$T/p/server/"; cp "$SRC/scripts/picsou" "$T/p/scripts/"
+cp "$SRC/server/compose.yml" "$SRC/server/source.lock" "$SRC/server/.env.example" "$T/p/server/"; cp "$SRC/scripts/picsou" "$T/p/scripts/"
 export LOG="$T/log" HOME="$T/home" STATE="$T/up" SERVE="$T/serve" TS_OK="$T/ts_ok"; : > "$LOG"; : > "$SERVE"
 
 cat > "$T/bin/docker" <<'S'
@@ -14,6 +14,7 @@ case "$*" in
   info) exit 0 ;;
   *" ps -q app"*) [ -f "$STATE" ] && echo abc || true ;;
   *" rm --stop"*) ;;
+  "build "*) [ -z "${FAIL_BUILD:-}" ] ;;
   *" pull"*) [ -z "${FAIL_PULL:-}" ] ;;
   *" up -d"*|*" start app"*) touch "$STATE" ;;
   *" stop"*) rm -f "$STATE" ;;
@@ -33,6 +34,14 @@ case "$*" in
   "status --json") echo '{}' ;;
   "serve status") cat "$SERVE" ;;
   "serve --bg"*) echo "proxy http://127.0.0.1:$3" > "$SERVE" ;;
+esac
+S
+cat > "$T/bin/git" <<'S'
+#!/usr/bin/env bash
+case "$*" in
+  *clone*) mkdir -p "${@: -1}"; echo "git $*" >> "$LOG" ;;
+  *archive*) tar -cf - -T /dev/null ;;
+  *rev-parse*) [ -d "$2" ] && echo "${COMMIT:-ac56870957ead73e3b8061ea10039062b059d9c5}" ;;
 esac
 S
 printf '#!/bin/sh\necho mac.exemple.ts.net.\n' > "$T/bin/plutil"
@@ -89,4 +98,22 @@ ok "le serveur de test est isolé" '! grep "compose" "$LOG" | grep -vq -- "-p pi
 bash "$P" stop >/dev/null; ok "stop" '[ ! -f "$STATE" ]'
 bash "$P" start >/dev/null; ok "start" '[ -f "$STATE" ]'
 ok "jamais de suppression du vrai volume" '! grep -E "down|volume rm" "$LOG" | grep -vq -- "-p picsou-test"'
+sed -i.bak '/PICSOU_VERSION/d' "$T/p/server/.env"; echo PICSOU_VERSION=1.3.10 >> "$T/p/server/.env"
+bash "$P" enable lbp >/dev/null
+ok "build refuse un code non relu" '! COMMIT=pirate bash "$P" build >/dev/null 2>&1'
+ok "build échoué garde les images actuelles" '! FAIL_BUILD=1 bash "$P" build >/dev/null 2>&1 && ! grep -q picsou-local "$T/p/server/.env"'
+: > "$LOG"
+ok "build réussit" 'bash "$P" build >/dev/null && env_has PICSOU_APP_IMAGE=picsou-local/app && env_has PICSOU_IMAGES=picsou-local'
+ok "build inclut le connecteur" 'grep -q "picsou-local/lbp-auth:1.3.10" "$LOG"'
+ok "build ne télécharge aucune image Picsou" '! grep -q " pull" <(grep -v -- "--pull never" "$LOG") && ! grep -q ghcr.io "$LOG"'
+: > "$LOG"; bash "$P" enable tr >/dev/null
+ok "enable construit aussi" 'grep -q "picsou-local/tr-auth" "$LOG" && env_has COMPOSE_PROFILES=lbp,tr'
+ok "enable échoué n'active rien" '! FAIL_BUILD=1 bash "$P" enable corum >/dev/null 2>&1 && env_has COMPOSE_PROFILES=lbp,tr'
+ok "update refuse une version non relue" '! printf "%s\n%s\n" "$pw" "$pw" | bash "$P" update 1.4.0 >/dev/null 2>&1 && env_has PICSOU_VERSION=1.3.10'
+echo "1.4.0 ac56870957ead73e3b8061ea10039062b059d9c5" >> "$T/p/server/source.lock"; sleep 1
+ok "update local échoué revient en arrière" '! printf "%s\n%s\n" "$pw" "$pw" | FAIL_BUILD=1 bash "$P" update 1.4.0 >/dev/null 2>&1 && env_has PICSOU_VERSION=1.3.10'
+sleep 1
+ok "update local" 'printf "%s\n%s\n" "$pw" "$pw" | bash "$P" update 1.4.0 >/dev/null && env_has PICSOU_VERSION=1.4.0'
+mkdir -p "$T/p/server/patches"; printf -- '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' > "$T/p/server/patches/1.4.0.patch"
+ok "build refuse une correction inapplicable" '! bash "$P" build >/dev/null 2>&1'
 echo "$N tests réussis"

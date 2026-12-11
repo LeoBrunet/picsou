@@ -18,7 +18,7 @@ x-connector: &connector
 services:
   app:
     <<: *common
-    image: ghcr.io/cloeille/picsou-finance:${PICSOU_VERSION:?lance scripts/picsou setup}
+    image: ${PICSOU_APP_IMAGE:-ghcr.io/cloeille/picsou-finance}:${PICSOU_VERSION:?lance scripts/picsou setup}
     mem_limit: 512m
     ports:
       # 127.0.0.1 est essentiel : sans lui, Picsou serait servi en clair à tout le Wi-Fi.
@@ -43,63 +43,63 @@ services:
   # Connecteurs bancaires lourds, éteints par défaut.
   tr-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/tr-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/tr-auth:${PICSOU_VERSION}
     profiles: ["tr", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   caisse-epargne-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/caisse-epargne-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/caisse-epargne-auth:${PICSOU_VERSION}
     profiles: ["caisse-epargne", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   lbp-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/lbp-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/lbp-auth:${PICSOU_VERSION}
     profiles: ["lbp", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   banque-populaire-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/banque-populaire-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/banque-populaire-auth:${PICSOU_VERSION}
     profiles: ["banque-populaire", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   bourse-direct-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/bourse-direct-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/bourse-direct-auth:${PICSOU_VERSION}
     profiles: ["bourse-direct", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   amundi-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/amundi-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/amundi-auth:${PICSOU_VERSION}
     profiles: ["amundi", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   fortuneo-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/fortuneo-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/fortuneo-auth:${PICSOU_VERSION}
     profiles: ["fortuneo", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   corum-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/corum-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/corum-auth:${PICSOU_VERSION}
     profiles: ["corum", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   revolut-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/revolut-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/revolut-auth:${PICSOU_VERSION}
     profiles: ["revolut", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
@@ -108,28 +108,28 @@ services:
 
   bnp-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/bnp-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/bnp-auth:${PICSOU_VERSION}
     profiles: ["bnp", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   bricks-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/bricks-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/bricks-auth:${PICSOU_VERSION}
     profiles: ["bricks", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   premiere-brique-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/premiere-brique-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/premiere-brique-auth:${PICSOU_VERSION}
     profiles: ["premiere-brique", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}
 
   amex-auth:
     <<: *connector
-    image: ghcr.io/cloeille/picsou-finance/amex-auth:${PICSOU_VERSION}
+    image: ${PICSOU_IMAGES:-ghcr.io/cloeille/picsou-finance}/amex-auth:${PICSOU_VERSION}
     profiles: ["amex", "all-connectors"]
     environment:
       APP_SIDECAR_API_KEY: ${APP_SIDECAR_API_KEY:-}

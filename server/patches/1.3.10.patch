@@ -1,0 +1,397 @@
+diff --git a/backend-rs/src/connectors/lbp/sync.rs b/backend-rs/src/connectors/lbp/sync.rs
+index 2cd4c5b..32280ce 100644
+--- a/backend-rs/src/connectors/lbp/sync.rs
++++ b/backend-rs/src/connectors/lbp/sync.rs
+@@ -908,7 +908,12 @@ async fn commit(state: &AppState, job: &SyncJob, prepared: &Prepared) -> JobResu
+         state,
+         &mut tx.as_handle(),
+         &prepared.accounts,
+-        imported,
++        // Local patch: with a product left out the list is not complete, so nothing is closed.
++        if prepared.unsupported.is_empty() {
++            imported
++        } else {
++            Vec::new()
++        },
+         job.member_id,
+         synced_at,
+     )
+@@ -1084,6 +1089,8 @@ fn type_of(kind: Option<&str>) -> Result<AccountType, SyncError> {
+         "CEL" => AccountType::Cel,
+         "CARD" => AccountType::CreditCard,
+         "LOAN" => AccountType::Loan,
++        // Local patch: valued as a balance, without positions.
++        "LIFE_INSURANCE" => AccountType::AssuranceVie,
+         // Never guess: an unknown kind means the format moved under us.
+         _ => return Err(invalid("an unknown account kind")),
+     })
+@@ -1099,6 +1106,7 @@ fn fallback_name(account_type: AccountType) -> &'static str {
+         AccountType::Pel => "PEL",
+         AccountType::Cel => "CEL",
+         AccountType::Savings => "Compte sur livret",
++        AccountType::AssuranceVie => "Assurance vie",
+         _ => "La Banque Postale account",
+     }
+ }
+diff --git a/services/lbp-auth/bank.py b/services/lbp-auth/bank.py
+index 02537ab..50f2213 100644
+--- a/services/lbp-auth/bank.py
++++ b/services/lbp-auth/bank.py
+@@ -721,6 +721,8 @@ class HttpxBankClient:
+                 await asyncio.sleep(1)
+                 return await self._read_accounts(client)
+         except parsers.FormatError as exc:
++            # Never an amount, a name nor an account number: see parsers.masked.
++            log.warning("La Banque Postale format changed reason=%s", str(exc) or "unspecified")
+             raise HTTPException(status_code=502, detail=exc.code) from None
+         except HTTPException:
+             raise
+@@ -731,6 +733,8 @@ class HttpxBankClient:
+ 
+     async def _read_accounts(self, client: httpx.AsyncClient) -> dict[str, Any]:
+         accounts: list[dict[str, Any]] = []
++        # Anything left out goes here: the backend then closes no account at zero.
++        unsupported: list[dict[str, str]] = []
+         for path in (SYNTHESE_CCP, SYNTHESE_EP):
+             response = await client.get(path, follow_redirects=False)
+             if response.status_code in (301, 302, 303, 307, 308):
+@@ -744,12 +748,26 @@ class HttpxBankClient:
+                 raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
+             if "formAccesCompte" in response.text:
+                 raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
+-            accounts.extend(parsers.parse_account_cards(response.text))
+-
++            page = path.rsplit("-", 1)[-1]
++            try:
++                accounts.extend(parsers.parse_account_cards(response.text, unsupported))
++            except parsers.NoCards as exc:
++                # No savings account (or no current one): the other page still counts.
++                log.warning("La Banque Postale page=%s skipped reason=%s", page, exc)
++                unsupported.append({"externalId": page, "familyCode": "NO_ACCOUNT_CARD"})
++            except parsers.FormatError as exc:
++                raise parsers.FormatError(f"page={page} {exc}") from None
++
++        for item in unsupported:
++            log.info("La Banque Postale left out product=%s", item["familyCode"])
+         if not accounts:
+-            raise HTTPException(status_code=502, detail="UPSTREAM_FORMAT_CHANGED")
++            raise parsers.FormatError("no importable account")
+ 
+         for account in accounts:
++            if account["kind"] == "LIFE_INSURANCE":
++                # A contract has no bank statement: its balance is all the card gives.
++                account["transactions"] = []
++                continue
+             path = RELEVE_CCP if account["typeRecherche"] == "5" else RELEVE_CNE
+             params = {
+                 "compte.numero": account["statementId"],
+@@ -767,11 +785,17 @@ class HttpxBankClient:
+                     "formAccesCompte" in response.text,
+                 )
+                 raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
+-            account["transactions"] = parsers.parse_transactions(response.text)
++            try:
++                account["transactions"] = parsers.parse_transactions(response.text)
++            except parsers.FormatError as exc:
++                # The balance is known: import it without its operations. The backend never
++                # deletes an operation, so earlier ones stay.
++                log.warning("La Banque Postale operations skipped kind=%s reason=%s", account["kind"], exc)
++                account["transactions"] = []
+ 
+         return {
+             "accounts": [self._normalized(account) for account in accounts],
+-            "unsupported": [],
++            "unsupported": unsupported,
+         }
+ 
+     # ─── plumbing ────────────────────────────────────────────────────────────
+diff --git a/services/lbp-auth/parsers.py b/services/lbp-auth/parsers.py
+index d02321d..b1fc263 100644
+--- a/services/lbp-auth/parsers.py
++++ b/services/lbp-auth/parsers.py
+@@ -43,6 +43,40 @@ _PRODUCTS = {
+     "compte bancaire": "CURRENT_ACCOUNT",
+ }
+ 
++def _plain(label: str) -> str:
++    """Lower case, no accent, no bracketed note: `Livret A (n°2)` -> `livret a`."""
++    label = re.sub(r"\([^)]*\)", " ", label.replace("\u2019", "'"))
++    label = unicodedata.normalize("NFKD", label)
++    label = "".join(char for char in label if not unicodedata.combining(char))
++    return _SPACES.sub(" ", label).strip(" .").casefold()
++
++
++# Local patch: labels the published table misses. The longest prefix wins, on a word boundary.
++_EXTRA_PRODUCTS = {
++    "compte courant": "CURRENT_ACCOUNT",
++    "compte cheque": "CURRENT_ACCOUNT",
++    "compte cheques": "CURRENT_ACCOUNT",
++    "compte joint": "CURRENT_ACCOUNT",
++    "livret developpement durable": "LDDS",
++    "plan epargne logement": "PEL",
++    "compte d'epargne logement": "CEL",
++}
++
++
++def product_kind(label: str) -> str | None:
++    plain = _plain(label)
++    table = {_plain(key): kind for key, kind in {**_PRODUCTS, **_EXTRA_PRODUCTS}.items()}
++    for key in sorted(table, key=len, reverse=True):
++        if plain == key or plain.startswith(key + " "):
++            return table[key]
++    return None
++
++
++def masked(label: str) -> str:
++    """A product label fit for a log line: no digit, 40 characters."""
++    return re.sub(r"\d", "#", label)[:40]
++
++
+ _TAG = re.compile(r"<[^>]+>")
+ _SPACES = re.compile(r"\s+")
+ 
+@@ -179,7 +213,39 @@ _EMPTY_SYNTHESIS = re.compile(
+ )
+ 
+ 
+-def parse_account_cards(source: str) -> list[dict]:
++class NoCards(FormatError):
++    """A page without a single account card."""
++
++
++def _life_insurance_card(block: str) -> dict | str | None:
++    """An open assurance-vie card as an account, "closed", or None for another card."""
++    link = re.search(r'href="([^"]*nsi\.module=assuranceVie[^"]*)"', block, re.I)
++    if not link:
++        return None
++    href = html_module.unescape(link.group(1))
++    status = re.search(r"nsi\.statutContrat=([A-Z]+)", href)
++    if status and status.group(1) == "CLOS":
++        return "closed"
++    number = re.search(r"N°\s*([0-9A-Za-z]+)", text(block))
++    if not number:
++        raise FormatError("assurance-vie card without contract number")
++    balance = re.search(r'class="amount-euro"[^>]*>(.*?)</p>', block, re.S | re.I)
++    if not balance:
++        raise FormatError("assurance-vie card without balance")
++    amount_html = re.sub(r'<span[^>]*\bsr-only\b[^>]*>.*?</span>', " ", balance.group(1), flags=re.S | re.I)
++    value, currency = _money(amount_html, "assurance-vie balance not a EUR amount")
++    product = re.search(r'class="pseudo-h3"[^>]*>(.*?)</span>', block, re.S | re.I)
++    label = text(product.group(1)) if product else ""
++    return {
++        "externalId": hashlib.sha1(number.group(1).encode("utf-8")).hexdigest(),
++        "kind": "LIFE_INSURANCE",
++        "name": label or "Assurance vie",
++        "balance": value,
++        "currency": currency,
++    }
++
++
++def parse_account_cards(source: str, unsupported: list[dict] | None = None) -> list[dict]:
+     """Accounts shown on a synthesis page, with balance and statement coordinates.
+ 
+     Fails closed on a cardless page -- a 200 maintenance/error/partial page must
+@@ -189,6 +255,10 @@ def parse_account_cards(source: str) -> list[dict]:
+     ``#mouvementsTable`` via ``_EMPTY_OPERATIONS``). No such empty-state marker
+     was observed on the real synthesis pages, so in practice a zero-card page
+     always raises ``FormatError`` (``UPSTREAM_FORMAT_CHANGED`` sidecar-side).
++
++    Local patch: given ``unsupported``, a card of an unknown product is listed there instead
++    of refusing every other account. The backend then closes no account. An assurance-vie
++    card (it links to the bank's `nsi` app, not to a statement) is read as its balance.
+     """
+     starts = [
+         m.start()
+@@ -203,6 +273,15 @@ def parse_account_cards(source: str) -> list[dict]:
+         end = starts[index + 1] if index + 1 < len(starts) else source.find("</li>", start)
+         block = source[start:end if end >= 0 else len(source)]
+ 
++        life = _life_insurance_card(block)
++        if life == "closed":
++            continue
++        if life:
++            if life["externalId"] not in seen:
++                seen.add(life["externalId"])
++                accounts.append(life)
++            continue
++
+         link = re.search(r'href="([^"]*compte\.numero=[^"]*)"', block, re.I)
+         if not link:
+             # A recognised card block without its statement link must fail
+@@ -225,12 +304,16 @@ def parse_account_cards(source: str) -> list[dict]:
+ 
+         product = re.search(r'class="pseudo-h3"[^>]*>(.*?)</span>', block, re.S | re.I)
+         label = text(product.group(1)) if product else ""
+-        kind = _PRODUCTS.get(label.casefold().rstrip(" ."))
++        kind = product_kind(label)
++        if not kind and unsupported is not None and label:
++            digest = hashlib.sha1(text(block).split("N°")[-1][:24].encode("utf-8")).hexdigest()
++            unsupported.append({"externalId": digest, "familyCode": masked(label)})
++            continue
+         if not kind:
+             # Never skip a recognized account card: a supported account with an
+             # unrecognized label must not be dropped from an otherwise "successful"
+             # snapshot. Fail closed so the format change is diagnosed, not silent.
+-            raise FormatError()
++            raise FormatError(f"unknown product '{masked(label)}'")
+ 
+         # `compte.numero` is a per-session UUID, not a stable account id: it
+         # differs between two logins. The bank's displayed account number does
+@@ -238,12 +321,12 @@ def parse_account_cards(source: str) -> list[dict]:
+         # the statement URL of this session.
+         number = re.search(r"N°\s*([0-9A-Za-z]+)", text(block))
+         if not number:
+-            raise FormatError()
++            raise FormatError("card without account number")
+         stable_id = hashlib.sha1(number.group(1).encode("utf-8")).hexdigest()
+ 
+         balance = re.search(r'class="amount-euro"[^>]*>(.*?)</p>', block, re.S | re.I)
+         if not balance:
+-            raise FormatError()
++            raise FormatError("card without balance")
+         if stable_id in seen:
+             continue
+         seen.add(stable_id)
+@@ -256,7 +339,7 @@ def parse_account_cards(source: str) -> list[dict]:
+             balance.group(1),
+             flags=re.S | re.I,
+         )
+-        balance, currency = _money(amount_html)
++        balance, currency = _money(amount_html, "card balance not a EUR amount")
+         accounts.append(
+             {
+                 "externalId": stable_id,
+@@ -270,7 +353,9 @@ def parse_account_cards(source: str) -> list[dict]:
+         )
+     if accounts:
+         if saw_linkless_card:
+-            raise FormatError()
++            if unsupported is None:
++                raise FormatError("card without statement link")
++            unsupported.append({"externalId": "linkless-card", "familyCode": "CARD_WITHOUT_LINK"})
+         return accounts
+     # Zero parsed cards: only an explicit empty state on a page that still
+     # shows its account-list container reads as "no accounts". Anything else
+@@ -279,7 +364,11 @@ def parse_account_cards(source: str) -> list[dict]:
+     # closes real accounts at zero.
+     if _SYNTHESIS_CONTAINER.search(source) and _EMPTY_SYNTHESIS.search(text(source)):
+         return []
+-    raise FormatError()
++    if saw_linkless_card:
++        raise FormatError("card without statement link")
++    if unsupported:
++        return []
++    raise NoCards(f"no account card (markers={len(starts)})")
+ 
+ 
+ # ─── operations table ────────────────────────────────────────────────────────
+@@ -301,7 +390,7 @@ def parse_transactions(source: str) -> list[dict]:
+         # empty history; fail closed unless the page explicitly says there is nothing.
+         if _EMPTY_OPERATIONS.search(text(source)):
+             return []
+-        raise FormatError()
++        raise FormatError("no operations table")
+     rows = re.findall(r'<tr class="row btn-full-lightbox".*?</tr>', table.group(0), re.S | re.I)
+     transactions: list[dict] = []
+     occurrences: dict[tuple[str, str, str], int] = {}
+@@ -313,17 +402,19 @@ def parse_transactions(source: str) -> list[dict]:
+             r'<td[^>]*class="[^"]*\bcol-montant\b(?!-)[^"]*"[^>]*>(.*?)</td>', row, re.S | re.I
+         )
+         if not date_part or not label_part or not amount_part or not visible_part:
+-            raise FormatError()
++            parts = (date_part, label_part, amount_part, visible_part)
++            raise FormatError("operation row misses " + ",".join(
++                name for name, part in zip(("date", "label", "amount", "visible"), parts) if not part))
+         try:
+             when = datetime.strptime(date_part.group(1).strip(), "%d/%m/%Y").date()
+         except ValueError as exc:
+-            raise FormatError() from exc
++            raise FormatError("operation date") from exc
+         label = text(label_part.group(1)) or "La Banque Postale operation"
+         # The value comes from the machine-formatted brut cell; the currency must
+         # come from the visible cell, which is the only one that carries it.
+         # A missing or non-EUR currency fails closed in `_money`.
+-        amount = _decimal(amount_part.group(1))
+-        _, currency = _money(visible_part.group(1))
++        amount = _decimal(amount_part.group(1), "operation amount")
++        _, currency = _money(visible_part.group(1), "operation currency")
+         # The rows carry no bank id. A deterministic hash over the visible fields
+         # plus an occurrence counter among identical rows keeps re-syncs idempotent
+         # when a new operation is prepended: the page index is not part of the key,
+@@ -346,3 +437,4 @@ def parse_transactions(source: str) -> list[dict]:
+             }
+         )
+     return transactions
++
+diff --git a/services/lbp-auth/test_life_insurance.py b/services/lbp-auth/test_life_insurance.py
+new file mode 100644
+index 0000000..7feebb1
+--- /dev/null
++++ b/services/lbp-auth/test_life_insurance.py
+@@ -0,0 +1,66 @@
++"""Local patch: assurance-vie cards on the savings synthesis, shaped like the real page."""
++
++import unittest
++from decimal import Decimal
++
++import fixtures
++import parsers
++
++NSI = ("https://voscomptesenligne.labanquepostale.fr/voscomptes/canalXHTML/securite/authentification/"
++       "recupererPointEntree-identif.ea?entree=nsi&amp;nsi.module=assuranceVie&amp;nsi.itemMenu=CONSULTER.1.2"
++       "&amp;nsi.identifiantContrat={number}&amp;nsi.codeProduit=123456&amp;nsi.statutContrat={status}")
++
++
++def card(label, number, amount, status="OUVERT"):
++    return f"""<li>
++<div class="account-resume2020 account-resume--cne">
++ <div class="cartridge"><div class="account-data">
++  <h3 class="title"><a href="{NSI.format(number=number, status=status)}" data-alert="true">
++   <span class="pseudo-h3" role="presentation">{label}&nbsp;</span><span role="presentation">Mr JEAN DUPONT&nbsp;</span>
++   <span role="presentation">N&deg;&nbsp;{number}</span></a></h3></div>
++ <div class="account-amount"><div class="account-amount-group">
++  <p class="amount-euro"> <span class="lib sr-only">Solde </span> {amount}&nbsp;&euro;</p></div>
++  <div class="additional-data"><p><span>Valorisation du contrat au 10/12/26</span></p></div></div>
++ </div>
++ <ul class="cartridge-links"><li><a href="{NSI.format(number=number, status=status)}&amp;nsi.operationType=VL">Versement libre</a></li></ul>
++</div>
++</li>"""
++
++
++def page(*cards):
++    extra = '<ul class="listeDesCartouches">' + "".join(cards) + "</ul>"
++    return fixtures.SYNTHESE_EP_HTML + extra
++
++
++class LifeInsuranceCardTest(unittest.TestCase):
++    def test_reads_an_open_contract_beside_the_livrets(self):
++        accounts = parsers.parse_account_cards(page(card("Cachemire 2 S&eacute;rie 2", "C2A123456", "+ 12 345,67")), [])
++        life = [a for a in accounts if a["kind"] == "LIFE_INSURANCE"]
++        self.assertEqual(len(life), 1)
++        self.assertEqual((life[0]["name"], life[0]["balance"]), ("Cachemire 2 Série 2", Decimal("12345.67")))
++        self.assertGreater(len(accounts), 1, "the livrets are still read")
++
++    def test_skips_a_closed_contract_without_failing(self):
++        unsupported = []
++        accounts = parsers.parse_account_cards(page(card("GMO", "123456789", "0", "CLOS")), unsupported)
++        self.assertFalse([a for a in accounts if a["kind"] == "LIFE_INSURANCE"])
++        self.assertEqual(unsupported, [])
++
++    def test_the_original_strict_reading_no_longer_fails(self):
++        parsers.parse_account_cards(page(card("Cachemire 2", "C2A123456", "1 000,00")))
++
++    def test_id_is_stable_and_differs_per_contract(self):
++        first = parsers.parse_account_cards(page(card("A", "C2A111111", "1,00"), card("B", "C2A222222", "2,00")), [])
++        again = parsers.parse_account_cards(page(card("A", "C2A111111", "5,00")), [])
++        ids = [a["externalId"] for a in first if a["kind"] == "LIFE_INSURANCE"]
++        self.assertEqual(len(set(ids)), 2)
++        self.assertIn([a["externalId"] for a in again if a["kind"] == "LIFE_INSURANCE"][0], ids)
++
++    def test_refuses_a_contract_without_balance(self):
++        broken = card("Cachemire", "C2A123456", "1,00").replace('class="amount-euro"', 'class="x"')
++        with self.assertRaises(parsers.FormatError):
++            parsers.parse_account_cards(page(broken), [])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -22,6 +22,8 @@ Dans Docker Desktop, cocher « Start Docker Desktop when you sign in ».
 | `scripts/picsou backup` | Sauvegarde chiffrée dans `~/Picsou-Sauvegardes` |
 | `scripts/picsou restore <fichier>` | Restaurer (remplace les données) |
 | `scripts/picsou update 1.3.11` | Sauvegarder, puis mettre à jour |
+| `scripts/picsou build` | Construire Picsou sur ce Mac, depuis le code relu |
+| `scripts/picsou compare` | Comparer les images publiées à celles construites ici |
 | `scripts/picsou enable tr` | Activer une banque « lourde » |
 | `scripts/picsou test start` | Serveur jetable pour l'app mobile |
 

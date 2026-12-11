@@ -69,6 +69,77 @@ publish() {
   put PICSOU_URL "https://$host"
 }
 
+# --- Images construites sur ce Mac, depuis le code relu ---
+SRC="$ROOT/vendor/picsou-finance"
+# Copie de SRC avec nos corrections (server/patches) : c'est elle qui est construite.
+PATCHED="$ROOT/vendor/patched"
+
+is_local() { [ -n "$(get PICSOU_APP_IMAGE)" ]; }
+
+locked_commit() { awk -v v="$1" '$1 == v { print $2 }' "$ROOT/server/source.lock"; }
+
+fetch_source() {
+  local version=$1 want
+  want=$(locked_commit "$version")
+  [ -n "$want" ] || die "la version $version n'a pas été relue (server/source.lock)."
+  if [ "$(git -C "$SRC" rev-parse HEAD 2>/dev/null || true)" != "$want" ] || [ -n "$(git -C "$SRC" status --porcelain --ignored 2>/dev/null)" ]; then
+    rm -rf "$SRC"
+    mkdir -p "$ROOT/vendor"
+    git clone -q -c advice.detachedHead=false --depth 1 --branch "$version" https://github.com/Cloeille/picsou-finance "$SRC"
+  fi
+  [ "$(git -C "$SRC" rev-parse HEAD)" = "$want" ] || die "le code téléchargé n'est pas celui qui a été relu. Arrêt."
+  rm -rf "$PATCHED"; mkdir -p "$PATCHED"
+  git -C "$SRC" archive HEAD | tar -xf - -C "$PATCHED"
+  if [ -f "$ROOT/server/patches/$version.patch" ]; then
+    patch -s -p1 -F0 -d "$PATCHED" < "$ROOT/server/patches/$version.patch" || die "la correction locale ne s'applique pas."
+  fi
+}
+
+base_of() {
+  case $1 in revolut|bnp|bricks|premiere-brique|amex) echo camoufox ;; *) echo chromium ;; esac
+}
+
+build_connector() {
+  local name=$1 version=$2 from=${3:-$PATCHED} prefix=${4:-} base
+  base=$(base_of "$name")
+  docker build --target "$base" -t "picsou-local/base-$base:$version" "$from/services/base"
+  docker build --build-arg "SIDECAR_BASE=picsou-local/base-$base:$version" \
+    -t "picsou-local/$prefix$name-auth:$version" "$from/services/$name-auth"
+}
+
+cmd_build() {
+  need_env; need_docker
+  local version name
+  version=$(get PICSOU_VERSION)
+  fetch_source "$version"
+  say "Construction de Picsou $version : compte 10 à 30 minutes la première fois."
+  docker build -f "$PATCHED/docker/Dockerfile" --build-arg "APP_VERSION=$version" -t "picsou-local/app:$version" "$PATCHED"
+  for name in $(get COMPOSE_PROFILES | tr ',' ' '); do build_connector "$name" "$version"; done
+  # Seulement maintenant : un échec plus haut laisse le serveur actuel intact.
+  put PICSOU_APP_IMAGE picsou-local/app
+  put PICSOU_IMAGES picsou-local
+  dc up -d --pull never
+  wait_ready "$(port)"
+  say "Picsou tourne maintenant avec les programmes construits sur ce Mac. Tes données sont conservées."
+}
+
+# Compare les images publiées à celles construites ici, sans jamais exécuter les publiées.
+cmd_compare() {
+  need_env; need_docker
+  is_local || die "lance d'abord : scripts/picsou build"
+  local version name
+  version=$(get PICSOU_VERSION)
+  fetch_source "$version"
+  for name in $(get COMPOSE_PROFILES | tr ',' ' '); do
+    say "== $name"
+    # Sans nos corrections : l'image publiée ne peut pas les contenir.
+    build_connector "$name" "$version" "$SRC" ref-
+    docker pull -q "ghcr.io/cloeille/picsou-finance/$name-auth:$version" >/dev/null
+    python3 -I "$ROOT/scripts/compare_images.py" "ghcr.io/cloeille/picsou-finance/$name-auth:$version" "picsou-local/ref-$name-auth:$version" \
+      || say "ATTENTION : le code de $name publié diffère du code relu."
+  done
+}
+
 cmd_setup() {
   need_docker
   if [ ! -f "$ENV_FILE" ]; then
@@ -81,7 +152,7 @@ cmd_setup() {
   fi
   [ -n "$(get PICSOU_URL)" ] || put PICSOU_URL "http://localhost:$(port)"
   say "Téléchargement de Picsou $(get PICSOU_VERSION)…"
-  dc pull
+  is_local || dc pull
   dc up -d
   wait_ready "$(port)"
   say "Picsou est prêt : $(get PICSOU_URL)"
@@ -140,11 +211,16 @@ cmd_enable() {
   [ -n "$name" ] || die "connecteur manquant. Choix : $CONNECTORS"
   need_docker
   current=$(get COMPOSE_PROFILES)
+  is_local || dc --profile "$name" pull "$name-auth"
+  if is_local; then
+    fetch_source "$(get PICSOU_VERSION)"
+    build_connector "$name" "$(get PICSOU_VERSION)"
+  fi
   case ",$current," in
     *",$name,"*) ;;
     *) put COMPOSE_PROFILES "${current:+$current,}$name" ;;
   esac
-  dc pull "$name-auth"; dc up -d
+  dc up -d
   say "Connecteur $name activé."
 }
 
@@ -214,11 +290,16 @@ cmd_update() {
   need_env
   local version=${1:-} old
   printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "usage : scripts/picsou update 1.3.11"
+  if is_local; then [ -n "$(locked_commit "$version")" ] || die "la version $version n'a pas été relue (server/source.lock)."; fi
   need_docker
   say "Sauvegarde obligatoire avant la mise à jour."
   cmd_backup
   old=$(get PICSOU_VERSION)
   put PICSOU_VERSION "$version"
+  if is_local; then
+    /bin/bash "$ROOT/scripts/picsou" build || { put PICSOU_VERSION "$old"; die "la construction a échoué. La version $old est conservée."; }
+    return 0
+  fi
   if ! dc pull; then put PICSOU_VERSION "$old"; die "version $version introuvable. Rien n'a changé."; fi
   dc up -d; wait_ready "$(port)"
   say "Picsou est en version $version (avant : $old)."
@@ -246,10 +327,12 @@ Usage : scripts/picsou <commande>
   setup               première installation
   start | stop        démarrer, arrêter
   status | doctor     état ; vérification de sécurité
-  logs                journal du serveur
+  logs [service]      journal (ex. : logs lbp-auth)
   iphone              accès depuis l'iPhone par Tailscale (facultatif)
   url                 adresse de Picsou
   app                 construire et installer l'app Mac
+  build               construire Picsou sur ce Mac au lieu de télécharger ses images
+  compare             comparer les images publiées à celles construites ici
   backup              sauvegarde chiffrée
   restore <fichier>   restaurer une sauvegarde
   update <version>    sauvegarder puis mettre à jour
@@ -265,10 +348,12 @@ case $cmd in
   stop) cmd_stop ;;
   status) cmd_status ;;
   doctor) cmd_doctor ;;
-  logs) need_env; need_docker; dc logs --tail 200 -f ;;
+  logs) need_env; need_docker; dc logs --tail 200 -f "$@" ;;
   iphone) cmd_iphone ;;
   url) need_env; get PICSOU_URL ;;
   app) exec /bin/bash "$ROOT/macos/build.sh" ;;
+  build) cmd_build ;;
+  compare) cmd_compare ;;
   backup) cmd_backup ;;
   restore) cmd_restore "$@" ;;
   update) cmd_update "$@" ;;
