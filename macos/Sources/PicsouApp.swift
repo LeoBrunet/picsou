@@ -19,7 +19,11 @@ struct PicsouApp: App {
                 Button("Recharger") { browser.reload() }.keyboardShortcut("r")
                 Button("Page précédente") { browser.goBack() }.keyboardShortcut("[")
             }
+            CommandGroup(replacing: .help) { MemoCommand() }
         }
+
+        Window("Mémo Picsou", id: "memo") { MemoView() }
+            .defaultSize(width: 640, height: 720)
 
         MenuBarExtra {
             MenuContent().environmentObject(server)
@@ -98,6 +102,10 @@ struct MenuContent: View {
         Text(server.status.label)
         Button("Ouvrir Picsou") {
             openWindow(id: "main")
+            NSApp.activate()
+        }
+        Button("Mémo") {
+            openWindow(id: "memo")
             NSApp.activate()
         }
         Divider()
