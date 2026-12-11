@@ -321,6 +321,45 @@ cmd_test() {
   esac
 }
 
+cmd_sumeria() {
+  need_env; need_docker
+  local version image key phone essai=""
+  case ${1:-} in --essai) essai=--essai ;; "") ;; *) die "usage : scripts/picsou sumeria [--essai]" ;; esac
+  healthy || die "Picsou ne tourne pas. Lance : scripts/picsou start"
+  [ -t 0 ] || die "lance cette commande dans le Terminal : il faudra taper le code reçu dans l'app Sumeria."
+  version=$(get PICSOU_VERSION)
+  image="picsou-local/base-chromium:$version"
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    fetch_source "$version"
+    docker build --target chromium -t "$image" "$PATCHED/services/base"
+  fi
+  phone=$(get SUMERIA_PHONE)
+  if [ -z "$phone" ]; then
+    read -r -p "Numéro de téléphone de ton compte Sumeria (ex. +33612345678) : " phone
+    printf '%s' "$phone" | grep -Eq '^\+?[0-9 ]{9,16}$' || die "numéro invalide."
+    put SUMERIA_PHONE "$phone"
+  fi
+  key=$(get PICSOU_SUMERIA_KEY)
+  if [ -z "$key" ] && [ -z "$essai" ]; then
+    say "Il faut une clé d'accès Picsou pour ce connecteur (une seule fois) :"
+    say "  Picsou → Réglages → Clés d'accès et MCP → Nouvelle clé"
+    say "  nom « Sumeria », permissions accounts:read, accounts:write, transactions:write, expiration Jamais."
+    read -rs -p "Colle la clé (psk_…, elle ne s'affiche pas) : " key; echo
+    case $key in psk_*) ;; *) die "ce n'est pas une clé Picsou (elle commence par psk_)." ;; esac
+    put PICSOU_SUMERIA_KEY "$key"
+  fi
+  mkdir -p "$ROOT/server/state"; chmod 700 "$ROOT/server/state"
+  # Conteneur jetable : code du connecteur en lecture seule, aucun droit particulier, et seul
+  # server/state/ est accessible en écriture. Les secrets passent par l'environnement, pas par
+  # la ligne de commande.
+  SUMERIA_PHONE="$phone" PICSOU_SUMERIA_KEY="$key" docker run --rm -it \
+    --user "$(id -u):$(id -g)" --network picsou_default --cap-drop ALL --security-opt no-new-privileges \
+    --read-only --tmpfs /tmp --shm-size 256m -e HOME=/tmp \
+    -e SUMERIA_PHONE -e PICSOU_SUMERIA_KEY -e PICSOU_INTERNAL_URL=http://app:8080 \
+    -v "$ROOT/connectors/sumeria:/opt/sumeria:ro" -v "$ROOT/server/state:/state" \
+    "$image" python -I /opt/sumeria/sumeria.py $essai
+}
+
 usage() {
   cat <<'T'
 Usage : scripts/picsou <commande>
@@ -338,6 +377,7 @@ Usage : scripts/picsou <commande>
   update <version>    sauvegarder puis mettre à jour
   enable|disable <banque>   connecteur bancaire lourd (tr, revolut, bnp…)
   test start|stop|reset     serveur jetable pour l'app mobile
+  sumeria [--essai]   synchroniser Sumeria (code de l'app à chaque fois)
 T
 }
 
@@ -360,6 +400,7 @@ case $cmd in
   enable) cmd_enable "$@" ;;
   disable) cmd_disable "$@" ;;
   test) cmd_test "$@" ;;
+  sumeria) cmd_sumeria "$@" ;;
   ""|help|-h|--help) usage ;;
   *) usage >&2; exit 2 ;;
 esac

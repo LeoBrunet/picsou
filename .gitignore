@@ -7,3 +7,4 @@
 macos/build/
 .DS_Store
 vendor/
+server/state/

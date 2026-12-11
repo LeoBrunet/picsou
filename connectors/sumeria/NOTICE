@@ -1,0 +1,4 @@
+Ce connecteur est une réécriture en Python, pour Picsou, de la méthode du connecteur Sumeria de
+CashCrawler (https://github.com/fabrahaingo/CashCrawler, licence MIT) : page de connexion
+app.sumeria.eu, points d'accès api.lydia-app.com /accounts et /history/_search, en-tête
+x-app-source. Aucun fichier de CashCrawler n'est copié.

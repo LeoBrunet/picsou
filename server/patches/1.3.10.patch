@@ -1,8 +1,7 @@
-diff --git a/backend-rs/src/connectors/lbp/sync.rs b/backend-rs/src/connectors/lbp/sync.rs
-index 2cd4c5b..32280ce 100644
+diff -ruN a/backend-rs/src/connectors/lbp/sync.rs b/backend-rs/src/connectors/lbp/sync.rs
 --- a/backend-rs/src/connectors/lbp/sync.rs
 +++ b/backend-rs/src/connectors/lbp/sync.rs
-@@ -908,7 +908,12 @@ async fn commit(state: &AppState, job: &SyncJob, prepared: &Prepared) -> JobResu
+@@ -908,7 +908,12 @@
          state,
          &mut tx.as_handle(),
          &prepared.accounts,
@@ -16,7 +15,7 @@ index 2cd4c5b..32280ce 100644
          job.member_id,
          synced_at,
      )
-@@ -1084,6 +1089,8 @@ fn type_of(kind: Option<&str>) -> Result<AccountType, SyncError> {
+@@ -1084,6 +1089,8 @@
          "CEL" => AccountType::Cel,
          "CARD" => AccountType::CreditCard,
          "LOAN" => AccountType::Loan,
@@ -25,7 +24,7 @@ index 2cd4c5b..32280ce 100644
          // Never guess: an unknown kind means the format moved under us.
          _ => return Err(invalid("an unknown account kind")),
      })
-@@ -1099,6 +1106,7 @@ fn fallback_name(account_type: AccountType) -> &'static str {
+@@ -1099,6 +1106,7 @@
          AccountType::Pel => "PEL",
          AccountType::Cel => "CEL",
          AccountType::Savings => "Compte sur livret",
@@ -33,11 +32,100 @@ index 2cd4c5b..32280ce 100644
          _ => "La Banque Postale account",
      }
  }
-diff --git a/services/lbp-auth/bank.py b/services/lbp-auth/bank.py
-index 02537ab..50f2213 100644
+diff -ruN a/backend-rs/src/sync/finary/client.rs b/backend-rs/src/sync/finary/client.rs
+--- a/backend-rs/src/sync/finary/client.rs
++++ b/backend-rs/src/sync/finary/client.rs
+@@ -338,12 +338,16 @@
+ 
+     async fn clerk_get(&self, path: &str) -> Result<String, Step> {
+         let url = format!("{}{path}{CLERK_QUERY_PARAMS}", self.clerk_base);
+-        clerk_outcome(send_with_retry(|| self.clerk_request(self.clerk.get(&url))).await?)
++        clerk_outcome(
++            path,
++            send_with_retry(|| self.clerk_request(self.clerk.get(&url))).await?,
++        )
+     }
+ 
+     async fn clerk_post(&self, path: &str, form_body: String) -> Result<String, Step> {
+         let url = format!("{}{path}{CLERK_QUERY_PARAMS}", self.clerk_base);
+         clerk_outcome(
++            path,
+             send_with_retry(|| {
+                 self.clerk_request(self.clerk.post(&url))
+                     .header("Content-Type", "application/x-www-form-urlencoded")
+@@ -377,7 +381,15 @@
+ 
+ /// Clerk's answer: 401 is a credentials failure, any other error status an IOException. The
+ /// body is not carried into the message: it can hold auth material.
+-fn clerk_outcome((status, body): (u16, String)) -> Result<String, Step> {
++fn clerk_outcome(path: &str, (status, body): (u16, String)) -> Result<String, Step> {
++    if status >= 400 {
++        // Correctif local : l'étape et les seuls codes d'erreur de Clerk, jamais la réponse.
++        tracing::warn!(
++            "Clerk refused {} with HTTP {status}: {}",
++            clerk_step(path),
++            clerk_error_codes(&body)
++        );
++    }
+     if status == 401 {
+         return Err(Step::Sync(
+             "Invalid Finary credentials. Please check your email and password.".to_owned(),
+@@ -389,6 +401,51 @@
+     Ok(body)
+ }
+ 
++/// The Clerk path with its sign-in and session ids masked.
++fn clerk_step(path: &str) -> String {
++    path.split('/')
++        .map(|part| {
++            if part.starts_with("sia_") || part.starts_with("sess_") {
++                "{id}"
++            } else {
++                part
++            }
++        })
++        .collect::<Vec<_>>()
++        .join("/")
++}
++
++/// The `errors[].code` values of a Clerk error body (short identifiers such as
++/// `form_password_incorrect`), or what kind of body it was when it is not Clerk JSON.
++fn clerk_error_codes(body: &str) -> String {
++    let Ok(json) = serde_json::from_str::<serde_json::Value>(body) else {
++        return if body.trim_start().starts_with('<') {
++            "HTML page (firewall or bot protection?)".to_owned()
++        } else {
++            "non-JSON body".to_owned()
++        };
++    };
++    let codes: Vec<String> = json
++        .get("errors")
++        .and_then(serde_json::Value::as_array)
++        .map(|errors| {
++            errors
++                .iter()
++                .filter_map(|e| e.get("code").and_then(serde_json::Value::as_str))
++                .filter(|c| {
++                    c.len() <= 64 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
++                })
++                .map(str::to_owned)
++                .collect()
++        })
++        .unwrap_or_default();
++    if codes.is_empty() {
++        "no Clerk error code".to_owned()
++    } else {
++        codes.join(", ")
++    }
++}
++
+ /// URLEncoder.encode(value, UTF_8): form encoding, space as '+'.
+ fn form(value: &str) -> String {
+     url::form_urlencoded::byte_serialize(value.as_bytes()).collect()
+diff -ruN a/services/lbp-auth/bank.py b/services/lbp-auth/bank.py
 --- a/services/lbp-auth/bank.py
 +++ b/services/lbp-auth/bank.py
-@@ -721,6 +721,8 @@ class HttpxBankClient:
+@@ -721,6 +721,8 @@
                  await asyncio.sleep(1)
                  return await self._read_accounts(client)
          except parsers.FormatError as exc:
@@ -46,7 +134,7 @@ index 02537ab..50f2213 100644
              raise HTTPException(status_code=502, detail=exc.code) from None
          except HTTPException:
              raise
-@@ -731,6 +733,8 @@ class HttpxBankClient:
+@@ -731,6 +733,8 @@
  
      async def _read_accounts(self, client: httpx.AsyncClient) -> dict[str, Any]:
          accounts: list[dict[str, Any]] = []
@@ -55,12 +143,11 @@ index 02537ab..50f2213 100644
          for path in (SYNTHESE_CCP, SYNTHESE_EP):
              response = await client.get(path, follow_redirects=False)
              if response.status_code in (301, 302, 303, 307, 308):
-@@ -744,12 +748,26 @@ class HttpxBankClient:
+@@ -744,12 +748,26 @@
                  raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
              if "formAccesCompte" in response.text:
                  raise HTTPException(status_code=401, detail="SESSION_EXPIRED")
 -            accounts.extend(parsers.parse_account_cards(response.text))
--
 +            page = path.rsplit("-", 1)[-1]
 +            try:
 +                accounts.extend(parsers.parse_account_cards(response.text, unsupported))
@@ -70,7 +157,7 @@ index 02537ab..50f2213 100644
 +                unsupported.append({"externalId": page, "familyCode": "NO_ACCOUNT_CARD"})
 +            except parsers.FormatError as exc:
 +                raise parsers.FormatError(f"page={page} {exc}") from None
-+
+ 
 +        for item in unsupported:
 +            log.info("La Banque Postale left out product=%s", item["familyCode"])
          if not accounts:
@@ -85,7 +172,7 @@ index 02537ab..50f2213 100644
              path = RELEVE_CCP if account["typeRecherche"] == "5" else RELEVE_CNE
              params = {
                  "compte.numero": account["statementId"],
-@@ -767,11 +785,17 @@ class HttpxBankClient:
+@@ -767,11 +785,17 @@
                      "formAccesCompte" in response.text,
                  )
                  raise HTTPException(status_code=502, detail="UPSTREAM_UNAVAILABLE")
@@ -105,11 +192,10 @@ index 02537ab..50f2213 100644
          }
  
      # ─── plumbing ────────────────────────────────────────────────────────────
-diff --git a/services/lbp-auth/parsers.py b/services/lbp-auth/parsers.py
-index d02321d..b1fc263 100644
+diff -ruN a/services/lbp-auth/parsers.py b/services/lbp-auth/parsers.py
 --- a/services/lbp-auth/parsers.py
 +++ b/services/lbp-auth/parsers.py
-@@ -43,6 +43,40 @@ _PRODUCTS = {
+@@ -43,6 +43,40 @@
      "compte bancaire": "CURRENT_ACCOUNT",
  }
  
@@ -150,7 +236,7 @@ index d02321d..b1fc263 100644
  _TAG = re.compile(r"<[^>]+>")
  _SPACES = re.compile(r"\s+")
  
-@@ -179,7 +213,39 @@ _EMPTY_SYNTHESIS = re.compile(
+@@ -179,7 +213,39 @@
  )
  
  
@@ -191,7 +277,7 @@ index d02321d..b1fc263 100644
      """Accounts shown on a synthesis page, with balance and statement coordinates.
  
      Fails closed on a cardless page -- a 200 maintenance/error/partial page must
-@@ -189,6 +255,10 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -189,6 +255,10 @@
      ``#mouvementsTable`` via ``_EMPTY_OPERATIONS``). No such empty-state marker
      was observed on the real synthesis pages, so in practice a zero-card page
      always raises ``FormatError`` (``UPSTREAM_FORMAT_CHANGED`` sidecar-side).
@@ -202,7 +288,7 @@ index d02321d..b1fc263 100644
      """
      starts = [
          m.start()
-@@ -203,6 +273,15 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -203,6 +273,15 @@
          end = starts[index + 1] if index + 1 < len(starts) else source.find("</li>", start)
          block = source[start:end if end >= 0 else len(source)]
  
@@ -218,7 +304,7 @@ index d02321d..b1fc263 100644
          link = re.search(r'href="([^"]*compte\.numero=[^"]*)"', block, re.I)
          if not link:
              # A recognised card block without its statement link must fail
-@@ -225,12 +304,16 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -225,12 +304,16 @@
  
          product = re.search(r'class="pseudo-h3"[^>]*>(.*?)</span>', block, re.S | re.I)
          label = text(product.group(1)) if product else ""
@@ -237,7 +323,7 @@ index d02321d..b1fc263 100644
  
          # `compte.numero` is a per-session UUID, not a stable account id: it
          # differs between two logins. The bank's displayed account number does
-@@ -238,12 +321,12 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -238,12 +321,12 @@
          # the statement URL of this session.
          number = re.search(r"N°\s*([0-9A-Za-z]+)", text(block))
          if not number:
@@ -252,7 +338,7 @@ index d02321d..b1fc263 100644
          if stable_id in seen:
              continue
          seen.add(stable_id)
-@@ -256,7 +339,7 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -256,7 +339,7 @@
              balance.group(1),
              flags=re.S | re.I,
          )
@@ -261,7 +347,7 @@ index d02321d..b1fc263 100644
          accounts.append(
              {
                  "externalId": stable_id,
-@@ -270,7 +353,9 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -270,7 +353,9 @@
          )
      if accounts:
          if saw_linkless_card:
@@ -272,7 +358,7 @@ index d02321d..b1fc263 100644
          return accounts
      # Zero parsed cards: only an explicit empty state on a page that still
      # shows its account-list container reads as "no accounts". Anything else
-@@ -279,7 +364,11 @@ def parse_account_cards(source: str) -> list[dict]:
+@@ -279,7 +364,11 @@
      # closes real accounts at zero.
      if _SYNTHESIS_CONTAINER.search(source) and _EMPTY_SYNTHESIS.search(text(source)):
          return []
@@ -285,7 +371,7 @@ index d02321d..b1fc263 100644
  
  
  # ─── operations table ────────────────────────────────────────────────────────
-@@ -301,7 +390,7 @@ def parse_transactions(source: str) -> list[dict]:
+@@ -301,7 +390,7 @@
          # empty history; fail closed unless the page explicitly says there is nothing.
          if _EMPTY_OPERATIONS.search(text(source)):
              return []
@@ -294,7 +380,7 @@ index d02321d..b1fc263 100644
      rows = re.findall(r'<tr class="row btn-full-lightbox".*?</tr>', table.group(0), re.S | re.I)
      transactions: list[dict] = []
      occurrences: dict[tuple[str, str, str], int] = {}
-@@ -313,17 +402,19 @@ def parse_transactions(source: str) -> list[dict]:
+@@ -313,17 +402,19 @@
              r'<td[^>]*class="[^"]*\bcol-montant\b(?!-)[^"]*"[^>]*>(.*?)</td>', row, re.S | re.I
          )
          if not date_part or not label_part or not amount_part or not visible_part:
@@ -318,15 +404,13 @@ index d02321d..b1fc263 100644
          # The rows carry no bank id. A deterministic hash over the visible fields
          # plus an occurrence counter among identical rows keeps re-syncs idempotent
          # when a new operation is prepended: the page index is not part of the key,
-@@ -346,3 +437,4 @@ def parse_transactions(source: str) -> list[dict]:
+@@ -346,3 +437,4 @@
              }
          )
      return transactions
 +
-diff --git a/services/lbp-auth/test_life_insurance.py b/services/lbp-auth/test_life_insurance.py
-new file mode 100644
-index 0000000..7feebb1
---- /dev/null
+diff -ruN a/services/lbp-auth/test_life_insurance.py b/services/lbp-auth/test_life_insurance.py
+--- a/services/lbp-auth/test_life_insurance.py
 +++ b/services/lbp-auth/test_life_insurance.py
 @@ -0,0 +1,66 @@
 +"""Local patch: assurance-vie cards on the savings synthesis, shaped like the real page."""

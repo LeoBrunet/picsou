@@ -116,4 +116,7 @@ sleep 1
 ok "update local" 'printf "%s\n%s\n" "$pw" "$pw" | bash "$P" update 1.4.0 >/dev/null && env_has PICSOU_VERSION=1.4.0'
 mkdir -p "$T/p/server/patches"; printf -- '--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n' > "$T/p/server/patches/1.4.0.patch"
 ok "build refuse une correction inapplicable" '! bash "$P" build >/dev/null 2>&1'
+rm -f "$T/p/server/patches/1.4.0.patch"
+ok "sumeria refuse sans terminal" '! bash "$P" sumeria </dev/null >/dev/null 2>&1'
+ok "sumeria refuse une option inconnue" '! bash "$P" sumeria --tout </dev/null >/dev/null 2>&1'
 echo "$N tests réussis"

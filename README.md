@@ -26,6 +26,7 @@ Dans Docker Desktop, cocher « Start Docker Desktop when you sign in ».
 | `scripts/picsou compare` | Comparer les images publiées à celles construites ici |
 | `scripts/picsou enable tr` | Activer une banque « lourde » |
 | `scripts/picsou test start` | Serveur jetable pour l'app mobile |
+| `scripts/picsou sumeria` | Synchroniser Sumeria (`--essai` : sans rien écrire) |
 
 BoursoBank, CIC, Crédit Mutuel ES, DEGIRO, Natixis et Sofidy fonctionnent sans `enable`.
 
@@ -33,6 +34,7 @@ BoursoBank, CIC, Crédit Mutuel ES, DEGIRO, Natixis et Sofidy fonctionnent sans 
 
 - **Mac en veille = iPhone sans données.** L'app Mac peut empêcher la veille automatique, mais pas celle du capot fermé.
 - **Enable Banking** refuse une adresse de retour en HTTP. Déclarer `https://localhost/sync/callback` (dans Picsou et chez Enable Banking), puis connecter la banque **depuis l'app Mac**, qui ramène ce retour vers Picsou.
+- **Sumeria** n'a ni connecteur Picsou ni Enable Banking. `connectors/sumeria/` (d'après le projet MIT [CashCrawler](https://github.com/fabrahaingo/CashCrawler)) se connecte comme app.sumeria.eu, avec le numéro et le code reçu dans l'app, puis écrit dans Picsou par sa clé d'accès (`/mcp/hooks/transactions` et MCP), sans modifier Picsou. Un code par synchronisation : pas de mise à jour en arrière-plan. Le solde est recalé sur celui de Sumeria à chaque fois. Correspondance des comptes : `server/state/sumeria.json`.
 - `server/.env` n'est pas publié sur GitHub. Garder le dépôt privé.
 - Si le dossier du projet est déplacé, relancer `scripts/picsou app`.
 - App Mac de ce dépôt ≠ app officielle : l'officielle a sa propre base et n'est pas joignable depuis l'iPhone.

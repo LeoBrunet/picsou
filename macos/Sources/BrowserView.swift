@@ -68,6 +68,10 @@ struct BrowserView: NSViewRepresentable {
             switch url.scheme {
             case "https", "about", "blob", "data": decisionHandler(.allow)
             case "http" where url.host() == home.host() && url.port == home.port: decisionHandler(.allow)
+            case "bankid":
+                // BankID sur ce Mac : l'app BankID s'ouvre, puis la banque reprend ici.
+                NSWorkspace.shared.open(url)
+                decisionHandler(.cancel)
             default: decisionHandler(.cancel)
             }
         }
